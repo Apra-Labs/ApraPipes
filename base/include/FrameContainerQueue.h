@@ -88,6 +88,38 @@ public:
 		}
 		return false;
 	}
+	// Module::queueCommand(cmd, true) uses push_back for priority commands. Without this
+	// override they landed in the adapter's own zero-capacity buffer and were dropped.
+	// Commands bypass should_push filtering on purpose.
+	void push_back(frame_container item)
+	{
+		if (mAdaptee.get() != nullptr)
+		{
+			mAdaptee->push_back(item);
+		}
+	}
+	void push_drop_oldest(frame_container item)
+	{
+		if (mAdaptee.get() != nullptr)
+		{
+			mAdaptee->push_drop_oldest(item);
+		}
+	}
+	frame_container peek()
+	{
+		if (mAdaptee.get() != nullptr)
+		{
+			return mAdaptee->peek();
+		}
+		return frame_container();
+	}
+	void flush()
+	{
+		if (mAdaptee.get() != nullptr)
+		{
+			mAdaptee->flush();
+		}
+	}
 	frame_container try_pop()
 	{
 		if (mAdaptee.get() != nullptr)
