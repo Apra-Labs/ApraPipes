@@ -797,57 +797,29 @@ void OrderedCacheOfFiles::retireOldFiles(uint64_t ts)
 
 void OrderedCacheOfFiles::dropFarthestFromTS(uint64_t ts)
 {
-	if (videoCache.empty())
+	if (videoCache.empty() || videoCache.size() < upperWaterMark)
 	{
 		return;
 	}
 
-	/* dropping algo */
-	int64_t begDistTS = ts - videoCache.begin()->start_ts;
-	auto absBeginDistance = abs(begDistTS);
-	int64_t endDistTS = ts - videoCache.rbegin()->start_ts;
-	auto absEndDistance = abs(endDistTS);
-	if (videoCache.size() >= upperWaterMark)
+	/* dropping algo: drop one file at a time from whichever end is farther from ts, till below the lower watermark.
+	The last file starting at or before ts (it holds ts) and the first one starting after ts (a fwd seek opens it
+	when ts is in a gap) are never dropped. */
+	while (videoCache.size() >= lowerWaterMark && videoCache.size() > 1)
 	{
-		if (absEndDistance <= absBeginDistance)
+		auto first = videoCacheStartTSIndex.begin();
+		auto last = std::prev(videoCacheStartTSIndex.end());
+		bool canDropBegin = std::next(first)->start_ts <= ts;
+		bool canDropEnd = std::prev(last)->start_ts > ts;
+		if (!canDropBegin && !canDropEnd)
 		{
-			auto itr = videoCache.begin();
-			while (itr != videoCache.end())
-			{
-				auto path = itr->path;
-				if (videoCache.size() >= lowerWaterMark)
-				{
-					std::unique_lock<std::mutex>(m_mutex);
-					// Note - erase returns the iterator of next element after deletion.
-					itr = videoCache.erase(itr);
-				}
-				else
-				{
-					return;
-				}
-			}
+			return;
 		}
-		else
-		{
-			// delete from end using the fwd iterator.
-			auto itr = videoCache.end();
-			--itr;
-			while (itr != videoCache.begin())
-			{
-				auto path = itr->path;
-				if (videoCache.size() >= lowerWaterMark)
-				{
-					std::unique_lock<std::mutex>(m_mutex);
-					// Note - erase returns the iterator of next element after deletion.
-					itr = videoCache.erase(itr);
-					--itr;
-				}
-				else
-				{
-					return;
-				}
-			}
-		}
+		// when both ends can be dropped first < ts < last, so the unsigned distances do not wrap
+		bool dropBegin = canDropBegin && (!canDropEnd || ts - first->start_ts >= last->start_ts - ts);
+
+		std::unique_lock<std::mutex>(m_mutex);
+		videoCacheStartTSIndex.erase(dropBegin ? first : last);
 	}
 }
 

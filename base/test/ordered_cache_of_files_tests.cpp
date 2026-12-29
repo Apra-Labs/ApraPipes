@@ -875,4 +875,100 @@ BOOST_AUTO_TEST_CASE(getFileAt_after_last_file_single_file)
 	BOOST_TEST(cof.getFileAt(1001, true) == only);
 }
 
+// Recordings of about 4 seconds each, one every 10 seconds, copied from a fixture.
+struct TrimRecordings : TempRecordings
+{
+	static constexpr uint64_t base = 1655895000000ULL;
+	// small watermarks: a trim starts at 5 files and leaves 3
+	static constexpr uint32_t lower = 4, upper = 5;
+	std::string dir = root.string();
+
+	static uint64_t ts(int index) { return base + index * 10000ULL; }
+
+	std::string add(uint64_t startTS)
+	{
+		boost::filesystem::copy_file("data/Mp4_videos/mp4_seek_tests/20220522/0016/1655895162221.mp4", path(startTS));
+		return path(startTS);
+	}
+
+	// seeks on a cache which was first filled around primeTS
+	void checkSeek(uint64_t primeTS, uint64_t seekTS, bool direction, const std::string &expected, uint64_t expectedSkip)
+	{
+		OrderedCacheOfFiles cof(dir, 100, lower, upper);
+		cof.parseFiles(primeTS, true, true);
+		uint64_t skipMsecs = 0;
+		std::string fileName;
+		BOOST_TEST_CONTEXT("prime " << primeTS - base << " seek " << seekTS - base << " fwd " << direction)
+		{
+			BOOST_TEST(cof.getRandomSeekFile(seekTS, direction, skipMsecs, fileName));
+			BOOST_TEST(fileName == expected);
+			BOOST_TEST(skipMsecs == expectedSkip);
+			BOOST_TEST(cof.getCacheSize() < lower);
+		}
+	}
+};
+
+BOOST_AUTO_TEST_CASE(seek_keeps_the_file_it_looks_for)
+{
+	LoggerSetup setup;
+	TrimRecordings recordings;
+	std::vector<std::string> files;
+	for (int i = 0; i < 10; i++)
+	{
+		files.push_back(recordings.add(TrimRecordings::ts(i)));
+	}
+	auto oldest = TrimRecordings::ts(0), newest = TrimRecordings::ts(9);
+
+	for (bool direction : {true, false})
+	{
+		recordings.checkSeek(newest, TrimRecordings::ts(0) + 1000, direction, files[0], 1000);
+		recordings.checkSeek(newest, TrimRecordings::ts(1) + 1000, direction, files[1], 1000);
+		recordings.checkSeek(oldest, TrimRecordings::ts(5) + 1000, direction, files[5], 1000);
+		recordings.checkSeek(oldest, TrimRecordings::ts(8) + 1000, direction, files[8], 1000);
+		recordings.checkSeek(oldest, TrimRecordings::ts(9) + 1000, direction, files[9], 1000);
+	}
+
+	// gap between two files: forward play opens the next one, backward play the previous one
+	recordings.checkSeek(oldest, TrimRecordings::ts(5) + 7000, true, files[6], 0);
+	recordings.checkSeek(oldest, TrimRecordings::ts(5) + 7000, false, files[5], 0);
+	recordings.checkSeek(newest, TrimRecordings::ts(2) + 7000, true, files[3], 0);
+
+	// far past the end
+	recordings.checkSeek(oldest, UINT64_MAX, false, files[9], 0);
+}
+
+BOOST_AUTO_TEST_CASE(seek_into_long_gap_keeps_the_next_file)
+{
+	LoggerSetup setup;
+	TrimRecordings recordings;
+	for (int i = 0; i < 6; i++)
+	{
+		recordings.add(TrimRecordings::ts(i));
+	}
+	auto next = recordings.add(TrimRecordings::ts(1000));
+
+	// the next file is much farther from the seek time than any older file
+	recordings.checkSeek(TrimRecordings::ts(0), TrimRecordings::ts(5) + 7000, true, next, 0);
+}
+
+BOOST_AUTO_TEST_CASE(trim_keeps_the_files_around_the_seek_time)
+{
+	LoggerSetup setup;
+	TrimRecordings recordings;
+	std::vector<std::string> files;
+	for (int i = 0; i < 6; i++)
+	{
+		files.push_back(recordings.add(TrimRecordings::ts(i)));
+	}
+
+	// lower watermark 1 asks for an empty cache: the file at or before the time and the one after it stay
+	OrderedCacheOfFiles cof(recordings.dir, 100, 1, 2);
+	cof.parseFiles(TrimRecordings::ts(0), true, true, true, TrimRecordings::ts(3) + 1000);
+	auto snapshot = cof.getSnapShot();
+
+	BOOST_TEST(snapshot.size() == 2);
+	BOOST_TEST(snapshot.count(files[3]) == 1);
+	BOOST_TEST(snapshot.count(files[4]) == 1);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
