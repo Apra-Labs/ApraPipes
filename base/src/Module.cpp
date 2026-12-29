@@ -522,9 +522,13 @@ bool Module::validateInputPins()
   {
     return true;
   }
-  else if (myNature == CONTROL && getNumberOfInputPins() > 0)
+  else if (myNature == CONTROL)
   {
-    throw AIPException(CTRL_MODULE_INVALID_STATE, "Illegal: Control module does not take any input pins.");
+    if (getNumberOfInputPins() > 0)
+    {
+      throw AIPException(CTRL_MODULE_INVALID_STATE, "Illegal: Control module does not take any input pins.");
+    }
+    return true;
   }
   return false;
 }
@@ -535,9 +539,13 @@ bool Module::validateOutputPins()
   {
     return true;
   }
-  else if (myNature == CONTROL && getNumberOfOutputPins() > 0)
+  else if (myNature == CONTROL)
   {
-    throw AIPException(CTRL_MODULE_INVALID_STATE, "Illegal: Control module does not take any input pins.");
+    if (getNumberOfOutputPins() > 0)
+    {
+      throw AIPException(CTRL_MODULE_INVALID_STATE, "Illegal: Control module does not take any input pins.");
+    }
+    return true;
   }
   return false;
 }
@@ -1432,6 +1440,15 @@ bool Module::preProcessControl(frame_container &frames) // ctrl: continue on thi
     if (frame->isEoP())
     {
       handleStop();
+      frames.erase(pinId);
+      continue;
+    }
+
+    if (frame->isPausePlay())
+    {
+      PlayPauseCommand ppCmd;
+      getCommand(ppCmd, frame);
+      handlePausePlay(ppCmd.speed, ppCmd.direction);
       frames.erase(pinId);
       continue;
     }

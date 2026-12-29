@@ -11,6 +11,10 @@
 #include "AIPExceptions.h"
 #include "ExternalSourceModule.h"
 #include "ExternalSinkModule.h"
+#include <atomic>
+#include <functional>
+#include <future>
+#include <thread>
 
 BOOST_AUTO_TEST_SUITE(simpleControlModule_tests)
 
@@ -315,6 +319,124 @@ BOOST_AUTO_TEST_CASE(simpleControlModule_enroll_ctrlMod_step_test, *boost::unit_
 
 	LOG_INFO << "SUCCESS: do not wait for step() to finish..."; // future.get()
 	return;
+}
+
+class CountingSource : public TestModuleSrc
+{
+public:
+	std::atomic<int> produced{0};
+
+	bool produce() override
+	{
+		produced++;
+		return TestModuleSrc::produce();
+	}
+};
+
+class CountingSink : public TestSink
+{
+public:
+	std::atomic<int> received{0};
+
+protected:
+	bool process(frame_container &frames) override
+	{
+		received++;
+		return true;
+	}
+};
+
+static bool waitFor(const std::function<bool()> &condition)
+{
+	auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+	while (!condition())
+	{
+		if (std::chrono::steady_clock::now() > deadline)
+		{
+			return false;
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(5));
+	}
+	return true;
+}
+
+// source -> sink with a control module
+struct ControlledPipeline
+{
+	boost::shared_ptr<CountingSource> source = boost::shared_ptr<CountingSource>(new CountingSource);
+	boost::shared_ptr<CountingSink> sink = boost::shared_ptr<CountingSink>(new CountingSink);
+	boost::shared_ptr<SimpleControlModule> control;
+	boost::shared_ptr<PipeLine> p = boost::shared_ptr<PipeLine>(new PipeLine("test"));
+
+	ControlledPipeline(boost::shared_ptr<SimpleControlModule> _control =
+		boost::shared_ptr<SimpleControlModule>(new SimpleControlModule(SimpleControlModuleProps())))
+		: control(_control)
+	{
+		source->setNext(sink);
+		p->appendModule(source);
+		p->addControlModule(control);
+		BOOST_TEST_REQUIRE(p->init());
+	}
+
+	// Module::play acts directly, instead of queueing, until the thread of the module is running
+	bool waitForControlThread()
+	{
+		return waitFor([this]() { return control->isModuleRunning(); });
+	}
+
+	bool waitForMoreFrames()
+	{
+		int before = sink->received;
+		return waitFor([this, before]() { return sink->received > before + 2; });
+	}
+
+	// stop, term and join; false if the join does not finish in time
+	bool stop()
+	{
+		std::promise<void> joined;
+		auto future = joined.get_future();
+		std::thread stopper([pipeline = p, joined = std::move(joined)]() mutable
+		{
+			pipeline->stop();
+			pipeline->term();
+			pipeline->wait_for_all();
+			joined.set_value();
+		});
+		if (future.wait_for(std::chrono::seconds(10)) != std::future_status::ready)
+		{
+			stopper.detach();
+			return false;
+		}
+		stopper.join();
+		return true;
+	}
+};
+
+BOOST_AUTO_TEST_CASE(pause_and_play_with_control_module)
+{
+	ControlledPipeline pipeline;
+	pipeline.p->run_all_threaded();
+	BOOST_TEST_REQUIRE(pipeline.waitForControlThread());
+	BOOST_TEST(pipeline.waitForMoreFrames());
+
+	pipeline.p->pause();
+	pipeline.p->play();
+
+	BOOST_TEST(pipeline.waitForMoreFrames());
+	BOOST_TEST_REQUIRE(pipeline.stop());
+}
+
+BOOST_AUTO_TEST_CASE(run_with_pause_then_play_with_control_module)
+{
+	ControlledPipeline pipeline;
+	pipeline.p->run_all_threaded_withpause();
+	BOOST_TEST_REQUIRE(pipeline.waitForControlThread());
+	BOOST_TEST(pipeline.source->produced == 0);
+
+	pipeline.p->play();
+
+	BOOST_TEST(pipeline.waitForMoreFrames());
+	BOOST_TEST_REQUIRE(pipeline.stop());
 }
 
 BOOST_AUTO_TEST_SUITE_END()
