@@ -295,6 +295,9 @@ public:
 		return true;
 	}
 private:
+	// Reused for every frame. prepend_buffer points into one of these until the next frame replaces it.
+	std::vector<uint8_t> spsPpsBufferVec;
+	uint8_t naluSizeBuffer[4];
 };
 
 bool DetailJpeg::write(frame_container& frames)
@@ -383,7 +386,8 @@ void DetailH264::modifyFrameOnNewSPSPPS(short naluType, frame_sp inH264ImageFram
 	{
 		frameSize = inH264ImageFrame->size() + spsPpsSize;
 	}
-	spsPpsBuffer = new uint8_t[spsPpsSize + 4];
+	spsPpsBufferVec.resize(spsPpsSize + 4);
+	spsPpsBuffer = spsPpsBufferVec.data();
 	//add the size of sps to the 4th byte of sps's nalu seprator (00 00 00 SpsSize 67)
 	memcpy(spsPpsBuffer, nalu, 3);
 	spsPpsBuffer += 3;
@@ -482,14 +486,13 @@ bool DetailH264::write(frame_container& frames)
 	}
 	else
 	{
-		uint8_t* naluData = new uint8_t[4];
 		// assign size of the frame to the NALU seperator for playability in default players
-		naluData[0] = (inH264ImageFrame->size() - 4 >> 24) & 0xFF;
-		naluData[1] = (inH264ImageFrame->size() - 4 >> 16) & 0xFF;
-		naluData[2] = (inH264ImageFrame->size() - 4 >> 8) & 0xFF;
-		naluData[3] = inH264ImageFrame->size() - 4 & 0xFF;
+		naluSizeBuffer[0] = (inH264ImageFrame->size() - 4 >> 24) & 0xFF;
+		naluSizeBuffer[1] = (inH264ImageFrame->size() - 4 >> 16) & 0xFF;
+		naluSizeBuffer[2] = (inH264ImageFrame->size() - 4 >> 8) & 0xFF;
+		naluSizeBuffer[3] = inH264ImageFrame->size() - 4 & 0xFF;
 
-		prepend_buffer.buffer = naluData;
+		prepend_buffer.buffer = naluSizeBuffer;
 		prepend_buffer.len = 4;
 
 		uint8_t* frameData = static_cast<uint8_t*>(inH264ImageFrame->data());

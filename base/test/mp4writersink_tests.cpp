@@ -18,6 +18,51 @@
 #include "OrderedCacheOfFiles.h"
 #include "AIPExceptions.h"
 #include <boost/filesystem.hpp>
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <mutex>
+#include <new>
+#include <set>
+
+// Replaces the global operator new[] / delete[] of the test binary. They forward to operator new / delete,
+// and remember the blocks allocated by a thread while that thread has counting switched on.
+namespace ArrayAllocationProbe
+{
+thread_local bool counting = false;
+std::atomic<size_t> liveCount{0};
+std::mutex mutex;
+
+std::set<void *> &liveBlocks()
+{
+	static auto *blocks = new std::set<void *>(); // never destroyed: delete[] can run during static destruction
+	return *blocks;
+}
+}
+
+void *operator new[](std::size_t size)
+{
+	void *ptr = ::operator new(size);
+	if (ArrayAllocationProbe::counting)
+	{
+		std::lock_guard<std::mutex> lock(ArrayAllocationProbe::mutex);
+		ArrayAllocationProbe::liveBlocks().insert(ptr);
+		ArrayAllocationProbe::liveCount = ArrayAllocationProbe::liveBlocks().size();
+	}
+	return ptr;
+}
+
+void operator delete[](void *ptr) noexcept
+{
+	if (ptr && ArrayAllocationProbe::liveCount)
+	{
+		std::lock_guard<std::mutex> lock(ArrayAllocationProbe::mutex);
+		ArrayAllocationProbe::liveBlocks().erase(ptr);
+		ArrayAllocationProbe::liveCount = ArrayAllocationProbe::liveBlocks().size();
+	}
+	::operator delete(ptr);
+}
 
 BOOST_AUTO_TEST_SUITE(mp4WriterSink_tests)
 
@@ -144,6 +189,57 @@ BOOST_AUTO_TEST_CASE(old_and_new_month_folders_read_in_time_order)
 	BOOST_TEST(visited == expected, boost::test_tools::per_element());
 	BOOST_CHECK_THROW(cof.getNextFileAfter(current, true), Mp4_Exception);
 }
+
+// Steps an H264 Mp4WriterSink on this thread with frames from ./data/h264_data and caller chosen timestamps.
+// The data has 231 frames; only the first one carries SPS and PPS.
+struct H264WriterStepper
+{
+	std::vector<std::vector<char>> input;
+	boost::shared_ptr<ExternalSourceModule> source;
+	boost::shared_ptr<Module> writer;
+	std::string pinId;
+
+	H264WriterStepper(const Mp4WriterSinkProps &props)
+	{
+		for (int i = 0; i <= 230; i++)
+		{
+			char path[64];
+			snprintf(path, sizeof(path), "./data/h264_data/FVDO_Freeway_4cif_%03d.H264", i);
+			std::ifstream file(path, std::ios::binary);
+			input.emplace_back(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+			BOOST_TEST_REQUIRE(!input.back().empty());
+		}
+
+		source = boost::shared_ptr<ExternalSourceModule>(new ExternalSourceModule());
+		auto metadata = framemetadata_sp(new H264Metadata(704, 576));
+		pinId = source->addOutputPin(metadata);
+		writer = boost::shared_ptr<Module>(new Mp4WriterSink(props));
+		source->setNext(writer);
+		BOOST_TEST_REQUIRE(source->init());
+		BOOST_TEST_REQUIRE(writer->init());
+	}
+
+	void step(size_t index, uint64_t timestamp, bool countAllocations = false)
+	{
+		auto &data = input[index % input.size()];
+		auto frame = source->makeFrame(data.size(), pinId);
+		memcpy(frame->data(), data.data(), data.size());
+		frame->timestamp = timestamp;
+		frame_container frames;
+		frames.insert(make_pair(pinId, frame));
+		source->send(frames);
+
+		ArrayAllocationProbe::counting = countAllocations;
+		writer->step();
+		ArrayAllocationProbe::counting = false;
+	}
+
+	void term()
+	{
+		source->term();
+		writer->term();
+	}
+};
 
 void writeH264(bool readLoop, int sleepSeconds, std::string outFolderPath, int chunkTime = 1)
 {
@@ -340,6 +436,29 @@ void read_write(std::string videoPath, std::string outPath, int width, int heigh
 	p.reset();
 
 	Test_Utils::deleteFolder(outPath);
+}
+
+BOOST_AUTO_TEST_CASE(h264_write_does_not_leak_per_frame)
+{
+	TempFolder temp;
+	H264WriterStepper stepper(Mp4WriterSinkProps(60, 10, 24, temp.path.string()));
+	size_t index = 0;
+	auto stepUntil = [&](size_t end, bool countAllocations)
+	{
+		for (; index < end; index++)
+		{
+			stepper.step(index, 1655895162221ULL + index * 40, countAllocations);
+		}
+	};
+
+	stepUntil(10, false); // opens the file
+	stepUntil(100, true);
+	size_t liveAfter100 = ArrayAllocationProbe::liveCount;
+	stepUntil(500, true); // covers SPS/PPS frames 231 and 462 in the same file
+	size_t liveAfter500 = ArrayAllocationProbe::liveCount;
+	stepper.term();
+
+	BOOST_TEST(liveAfter500 == liveAfter100);
 }
 
 BOOST_AUTO_TEST_CASE(jpg_rgb_24_to_mp4v)
