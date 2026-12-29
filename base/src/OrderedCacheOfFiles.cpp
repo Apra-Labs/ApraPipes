@@ -14,8 +14,51 @@ OrderedCacheOfFiles::OrderedCacheOfFiles(std::string& video_folder, uint32_t ini
 	cleanCacheOnMainThread = true;
 }
 
+OrderedCacheOfFiles::~OrderedCacheOfFiles()
+{
+	{
+		std::lock_guard<std::mutex> lock(m_mutex);
+		stopDropThread = true;
+		dropThreadWakeup.notify_one();
+	}
+	// not while holding m_mutex: the thread needs it to finish
+	if (dropThread.joinable())
+	{
+		dropThread.join();
+	}
+}
+
+void OrderedCacheOfFiles::cleanCacheOnSeperateThread(bool flag)
+{
+	std::lock_guard<std::mutex> lock(m_mutex);
+	cleanCacheOnMainThread = !flag;
+}
+
+void OrderedCacheOfFiles::updateBatchSize(uint32_t _batchSize)
+{
+	std::lock_guard<std::mutex> lock(m_mutex);
+	batchSize = _batchSize;
+}
+
+size_t OrderedCacheOfFiles::getCacheSize()
+{
+	std::lock_guard<std::mutex> lock(m_mutex);
+	return videoCache.size();
+}
+
+std::string OrderedCacheOfFiles::getLastVideoInCache()
+{
+	std::lock_guard<std::mutex> lock(m_mutex);
+	if (videoCache.empty())
+	{
+		throw Mp4Exception(MP4_OCOF_EMPTY, "Calling getLastVideoInCache() on empty cache.");
+	}
+	return videoCache.rbegin()->path;
+}
+
 uint64_t OrderedCacheOfFiles::getFileDuration(std::string& filename)
 {
+	std::lock_guard<std::mutex> lock(m_mutex);
 	auto videoIter = videoCache.find(filename);
 	if (videoIter == videoCache.end())
 	{
@@ -31,6 +74,7 @@ uint64_t OrderedCacheOfFiles::getFileDuration(std::string& filename)
 
 bool OrderedCacheOfFiles::fetchFromCache(std::string& videoFile, uint64_t& start_ts, uint64_t& end_ts)
 {
+	std::lock_guard<std::mutex> lock(m_mutex);
 	LOG_TRACE << "fetchFromCache called...";
 	start_ts = 0;
 	end_ts = 0;
@@ -63,6 +107,7 @@ bool OrderedCacheOfFiles::fetchFromCache(std::string& videoFile, uint64_t& start
 
 bool OrderedCacheOfFiles::fetchAndUpdateFromDisk(std::string videoFile, uint64_t& start_ts, uint64_t& end_ts)
 {
+	std::lock_guard<std::mutex> lock(m_mutex);
 	LOG_TRACE << "getFileStartAndEnd called...";
 	start_ts = 0;
 	end_ts = 0;
@@ -92,7 +137,7 @@ bool OrderedCacheOfFiles::fetchAndUpdateFromDisk(std::string videoFile, uint64_t
 	// force update regardless of end_ts != 0
 	uint64_t tstart_ts, tend_ts;
 	readVideoStartEnd(videoFile, tstart_ts, tend_ts);
-	updateCache(videoFile, tstart_ts, tend_ts);
+	updateCacheLocked(videoFile, tstart_ts, tend_ts);
 
 	end_ts = iter->end_ts;
 
@@ -104,6 +149,7 @@ bool OrderedCacheOfFiles::fetchAndUpdateFromDisk(std::string videoFile, uint64_t
 */
 std::map<std::string, std::pair<uint64_t, uint64_t>> OrderedCacheOfFiles::getSnapShot()
 {
+	std::lock_guard<std::mutex> lock(m_mutex);
 	std::map<std::string, std::pair<uint64_t, uint64_t>> snap;
 	for (auto it = videoCache.begin(); it != videoCache.end(); ++it)
 	{
@@ -154,7 +200,14 @@ bool OrderedCacheOfFiles::probe(boost::filesystem::path potentialMp4File, std::s
 
 bool OrderedCacheOfFiles::getPreviousAndNextFile(std::string videoPath, std::string& previousFile, std::string& nextFile)
 {
+	std::lock_guard<std::mutex> lock(m_mutex);
 	auto videoIter = videoCache.find(videoPath);
+	if (videoIter == videoCache.end())
+	{
+		previousFile = "";
+		nextFile = "";
+		return false;
+	}
 	videoIter++;
 	if (videoIter == videoCache.end())
 	{
@@ -193,6 +246,12 @@ If ts is not present in the file returned by isTimeStampInFile(),
 then use the getNextFileAfter() to conclude.
 */
 std::string OrderedCacheOfFiles::getFileAt(uint64_t timestamp, bool direction)
+{
+	std::lock_guard<std::mutex> lock(m_mutex);
+	return getFileAtLocked(timestamp, direction);
+}
+
+std::string OrderedCacheOfFiles::getFileAtLocked(uint64_t timestamp, bool direction)
 {
 	if (videoCache.empty())
 	{
@@ -263,9 +322,19 @@ std::string OrderedCacheOfFiles::getFileAt(uint64_t timestamp, bool direction)
 
 std::string OrderedCacheOfFiles::getNextFileAfter(std::string& currentFile, bool direction)
 {
+	std::lock_guard<std::mutex> lock(m_mutex);
+	return getNextFileAfterLocked(currentFile, direction);
+}
+
+std::string OrderedCacheOfFiles::getNextFileAfterLocked(std::string& currentFile, bool direction)
+{
 	// corner case of END_ITER
 	if (currentFile == cacheIteratorState.END_ITER)
 	{
+		if (videoCache.empty())
+		{
+			throw Mp4Exception(MP4_OCOF_EMPTY, "Calling getNextFileAfter() on empty cache.");
+		}
 		auto iter = videoCache.end();
 		--iter;
 		return iter->path;
@@ -314,6 +383,12 @@ std::string OrderedCacheOfFiles::getNextFileAfter(std::string& currentFile, bool
 
 bool OrderedCacheOfFiles::isTimeStampInFile(std::string& filePath, uint64_t timestamp)
 {
+	std::lock_guard<std::mutex> lock(m_mutex);
+	return isTimeStampInFileLocked(filePath, timestamp);
+}
+
+bool OrderedCacheOfFiles::isTimeStampInFileLocked(std::string& filePath, uint64_t timestamp)
+{
 	// corner case of END_ITER
 	if (filePath == cacheIteratorState.END_ITER)
 	{
@@ -330,7 +405,7 @@ bool OrderedCacheOfFiles::isTimeStampInFile(std::string& filePath, uint64_t time
 	{
 		uint64_t tstart_ts, tend_ts;
 		readVideoStartEnd(filePath, tstart_ts, tend_ts);
-		updateCache(filePath, tstart_ts, tend_ts);
+		updateCacheLocked(filePath, tstart_ts, tend_ts);
 	}
 
 	if (timestamp >= videoIter->start_ts && timestamp <= videoIter->end_ts)
@@ -396,6 +471,12 @@ void OrderedCacheOfFiles::readVideoStartEnd(std::string& filePath, uint64_t& sta
 
 void OrderedCacheOfFiles::updateCache(std::string& filePath, uint64_t& start_ts, uint64_t& end_ts)
 {
+	std::lock_guard<std::mutex> lock(m_mutex);
+	updateCacheLocked(filePath, start_ts, end_ts);
+}
+
+void OrderedCacheOfFiles::updateCacheLocked(std::string& filePath, uint64_t& start_ts, uint64_t& end_ts)
+{
 	auto videoIter = videoCache.find(filePath);
 	if (videoIter == videoCache.end())
 	{
@@ -407,17 +488,18 @@ void OrderedCacheOfFiles::updateCache(std::string& filePath, uint64_t& start_ts,
 	{
 		return;
 	}
-	std::unique_lock<std::mutex> lock(m_mutex);
 	videoCache.modify(videoIter, [start_ts, end_ts](auto& entry) {entry.start_ts = start_ts;  entry.end_ts = end_ts; });
 }
 
 /* throws MP4_UNEXPECTED_STATE, MP4_OCOF_EMPTY */
 bool OrderedCacheOfFiles::getRandomSeekFile(uint64_t skipTS, bool direction, uint64_t& skipMsecs, std::string& skipVideoFile)
 {
+	std::lock_guard<std::mutex> lock(m_mutex);
 	skipMsecs = 0;
 	skipVideoFile = "";
 	uint64_t freshParseStartTS = skipTS;
 	bool queryBeforeCacheStart = false;
+	dropAroundTS = skipTS; // a drop still pending from an earlier call must not evict the file found here
 
 	// track  playback dir
 	if (lastKnownPlaybackDir != direction)
@@ -426,7 +508,11 @@ bool OrderedCacheOfFiles::getRandomSeekFile(uint64_t skipTS, bool direction, uin
 	}
 
 	/* Perform a fresh disk parse in way to ensure that no holes are created in the cache. */
-	if (direction)
+	if (videoCache.empty()) // never filled, or cleared by another thread
+	{
+		queryBeforeCacheStart = true;
+	}
+	else if (direction)
 	{
 		if (skipTS < videoCache.begin()->start_ts)
 		{
@@ -446,7 +532,7 @@ bool OrderedCacheOfFiles::getRandomSeekFile(uint64_t skipTS, bool direction, uin
 		{
 			// check if skipTS lies in the last file, then no need to do fresh Disk parse
 			std::string lastFileInCache = videoCache.rbegin()->path;
-			if (!isTimeStampInFile(lastFileInCache, skipTS))
+			if (!isTimeStampInFileLocked(lastFileInCache, skipTS))
 			{
 				// parse - green
 				queryBeforeCacheStart = true;
@@ -462,10 +548,10 @@ bool OrderedCacheOfFiles::getRandomSeekFile(uint64_t skipTS, bool direction, uin
 
 	if (!queryBeforeCacheStart)
 	{
-		bool isSkipFileInCache = getFileFromCache(skipTS, direction, skipVideoFile);
+		bool isSkipFileInCache = getFileFromCacheLocked(skipTS, direction, skipVideoFile);
 		if (isSkipFileInCache)
 		{
-			bool isTsInFile = isTimeStampInFile(skipVideoFile, skipTS);
+			bool isTsInFile = isTimeStampInFileLocked(skipVideoFile, skipTS);
 			if (isTsInFile)
 			{
 				auto cachedFile = videoCache.find(skipVideoFile);
@@ -477,7 +563,7 @@ bool OrderedCacheOfFiles::getRandomSeekFile(uint64_t skipTS, bool direction, uin
 	}
 
 	/* fresh parse is required - cache will be updated according to the skipTS */
-	bool foundRelevantFiles = parseFiles(freshParseStartTS, direction, true, true, skipTS); // enable includeExactMatch, disableBatchSizeCheck, drop farthest from skipTS
+	bool foundRelevantFiles = parseFilesLocked(freshParseStartTS, direction, true, true, skipTS); // enable includeExactMatch, disableBatchSizeCheck, drop farthest from skipTS
 	if (!foundRelevantFiles)
 	{
 		// seek fails
@@ -497,7 +583,7 @@ bool OrderedCacheOfFiles::getRandomSeekFile(uint64_t skipTS, bool direction, uin
 		// green
 		skipVideoFile = videoCache.rbegin()->path;
 		// set correct skipMsecs if skipTS is indeed inside the skipVideoFile before returning
-		bool isTSInFile = isTimeStampInFile(skipVideoFile, skipTS);
+		bool isTSInFile = isTimeStampInFileLocked(skipVideoFile, skipTS);
 		if (isTSInFile)
 		{
 			auto videoEntry = videoCache.find(skipVideoFile);
@@ -508,7 +594,7 @@ bool OrderedCacheOfFiles::getRandomSeekFile(uint64_t skipTS, bool direction, uin
 	}
 
 	// check in updated cache data
-	bool isSkipFileInCache = getFileFromCache(skipTS, direction, skipVideoFile);
+	bool isSkipFileInCache = getFileFromCacheLocked(skipTS, direction, skipVideoFile);
 	if (!isSkipFileInCache)
 	{
 		/*case: in case of fwd parse, cache might include last file on disk as relevant file,
@@ -517,7 +603,7 @@ bool OrderedCacheOfFiles::getRandomSeekFile(uint64_t skipTS, bool direction, uin
 		//throw Mp4Exception(MP4_UNEXPECTED_STATE, "unexpected error happened while searching for file in cache.");
 	}
 	// skipMsecs = 0, if the skipTS doesn't lie inside any file. Else, calc based on start_ts of skipVideoFile.
-	bool isTSInFile = isTimeStampInFile(skipVideoFile, skipTS);
+	bool isTSInFile = isTimeStampInFileLocked(skipVideoFile, skipTS);
 	if (isTSInFile)
 	{
 		auto videoEntry = videoCache.find(skipVideoFile);
@@ -530,10 +616,16 @@ bool OrderedCacheOfFiles::getRandomSeekFile(uint64_t skipTS, bool direction, uin
 /* throws MP4_OCOF_EMPTY*/
 bool OrderedCacheOfFiles::getFileFromCache(uint64_t timestamp, bool direction, std::string& fileName)
 {
+	std::lock_guard<std::mutex> lock(m_mutex);
+	return getFileFromCacheLocked(timestamp, direction, fileName);
+}
+
+bool OrderedCacheOfFiles::getFileFromCacheLocked(uint64_t timestamp, bool direction, std::string& fileName)
+{
 	try
 	{
-		fileName = getFileAt(timestamp, direction);
-		bool tsInFileFlag = isTimeStampInFile(fileName, timestamp);
+		fileName = getFileAtLocked(timestamp, direction);
+		bool tsInFileFlag = isTimeStampInFileLocked(fileName, timestamp);
 
 		if (tsInFileFlag)
 		{
@@ -548,13 +640,13 @@ bool OrderedCacheOfFiles::getFileFromCache(uint64_t timestamp, bool direction, s
 			{
 				uint64_t tstart_ts, tend_ts;
 				readVideoStartEnd(fileName, tstart_ts, tend_ts);
-				updateCache(fileName, tstart_ts, tend_ts);
+				updateCacheLocked(fileName, tstart_ts, tend_ts);
 				if (timestamp >= tstart_ts && timestamp <= tend_ts)
 				{
 					return true;
 				}
 			}
-			fileName = getNextFileAfter(fileName, direction);
+			fileName = getNextFileAfterLocked(fileName, direction);
 			return true;
 		}
 	}
@@ -577,7 +669,6 @@ bool OrderedCacheOfFiles::getFileFromCache(uint64_t timestamp, bool direction, s
 
 void OrderedCacheOfFiles::insertInVideoCache(Video vid)
 {
-	std::unique_lock<std::mutex> lock(m_mutex);
 	videoCache.insert(vid);
 }
 
@@ -665,6 +756,12 @@ std::vector<boost::filesystem::path> OrderedCacheOfFiles::parseAndSortMp4Files(c
 }
 
 bool OrderedCacheOfFiles::parseFiles(uint64_t start_ts, bool direction, bool includeFloorFile, bool disableBatchSizeCheck, uint64_t skipTS)
+{
+	std::lock_guard<std::mutex> lock(m_mutex);
+	return parseFilesLocked(start_ts, direction, includeFloorFile, disableBatchSizeCheck, skipTS);
+}
+
+bool OrderedCacheOfFiles::parseFilesLocked(uint64_t start_ts, bool direction, bool includeFloorFile, bool disableBatchSizeCheck, uint64_t skipTS)
 {
 	// Note- direction: synced with playback direction
 	int parsedFilesCount = 0;
@@ -781,6 +878,7 @@ bool OrderedCacheOfFiles::parseFiles(uint64_t start_ts, bool direction, bool inc
 
 void OrderedCacheOfFiles::retireOldFiles(uint64_t ts)
 {
+	dropAroundTS = ts;
 	/* cant blindly delete from the cache end which is opposite to direction --
 	eg. seek queryBeforeCache will drop new files as well */
 	if (cleanCacheOnMainThread)
@@ -788,11 +886,27 @@ void OrderedCacheOfFiles::retireOldFiles(uint64_t ts)
 		dropFarthestFromTS(ts);
 		return;
 	}
-	if (mThread)
+	dropRequested = true;
+	if (!dropThread.joinable())
 	{
-		mThread->join();
+		dropThread = std::thread(&OrderedCacheOfFiles::runDropThread, this);
 	}
-	mThread = boost::shared_ptr<std::thread>(new std::thread(boost::bind(&OrderedCacheOfFiles::dropFarthestFromTS, this, ts)));
+	dropThreadWakeup.notify_one();
+}
+
+void OrderedCacheOfFiles::runDropThread()
+{
+	std::unique_lock<std::mutex> lock(m_mutex);
+	while (true)
+	{
+		dropThreadWakeup.wait(lock, [this] { return stopDropThread || dropRequested; });
+		if (stopDropThread)
+		{
+			return;
+		}
+		dropRequested = false;
+		dropFarthestFromTS(dropAroundTS);
+	}
 }
 
 void OrderedCacheOfFiles::dropFarthestFromTS(uint64_t ts)
@@ -818,39 +932,38 @@ void OrderedCacheOfFiles::dropFarthestFromTS(uint64_t ts)
 		// when both ends can be dropped first < ts < last, so the unsigned distances do not wrap
 		bool dropBegin = canDropBegin && (!canDropEnd || ts - first->start_ts >= last->start_ts - ts);
 
-		std::unique_lock<std::mutex>(m_mutex);
 		videoCacheStartTSIndex.erase(dropBegin ? first : last);
 	}
 }
 
 void OrderedCacheOfFiles::deleteLostEntry(std::string& filePath)
 {
+	std::lock_guard<std::mutex> lock(m_mutex);
 	auto itr = videoCache.find(filePath);
 	if (itr == videoCache.end())
 	{
 		return;
 	}
 
-	std::unique_lock<std::mutex>(m_mutex);
-	itr = videoCache.erase(itr); // erase gives updated itr from cache
-
-	return;
+	videoCache.erase(itr);
 }
 
 void OrderedCacheOfFiles::clearCache()
 {
-	if (videoCache.size())
-	{
-		std::unique_lock<std::mutex>(m_mutex);
-		videoCache.clear();
-	}
+	std::lock_guard<std::mutex> lock(m_mutex);
+	videoCache.clear();
 }
 
 bool OrderedCacheOfFiles::refreshCache()
 {
+	std::lock_guard<std::mutex> lock(m_mutex);
 	auto direction = lastKnownPlaybackDir;
+	if (videoCache.empty())
+	{
+		return parseFilesLocked(direction ? 0 : UINT64_MAX, direction, true, true);
+	}
 	auto startParsingFrom = direction ? videoCache.begin()->start_ts : videoCache.rbegin()->end_ts;
-	return parseFiles(startParsingFrom, direction, true, true);
+	return parseFilesLocked(startParsingFrom, direction, true, true);
 }
 
 /* Utils methods */

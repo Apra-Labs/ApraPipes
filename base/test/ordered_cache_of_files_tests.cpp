@@ -9,7 +9,11 @@
 #include "Logger.h"
 #include "OrderedCacheOfFiles.h"
 #include "AIPExceptions.h"
+#include <atomic>
+#include <chrono>
 #include <fstream>
+#include <functional>
+#include <thread>
 
 BOOST_AUTO_TEST_SUITE(ordered_file_cache)
 
@@ -969,6 +973,123 @@ BOOST_AUTO_TEST_CASE(trim_keeps_the_files_around_the_seek_time)
 	BOOST_TEST(snapshot.size() == 2);
 	BOOST_TEST(snapshot.count(files[3]) == 1);
 	BOOST_TEST(snapshot.count(files[4]) == 1);
+}
+
+BOOST_AUTO_TEST_CASE(switch_back_to_main_thread_after_background_drop)
+{
+	LoggerSetup setup;
+	TrimRecordings recordings;
+	for (int i = 0; i < 10; i++)
+	{
+		recordings.add(TrimRecordings::ts(i));
+	}
+	{
+		OrderedCacheOfFiles cof(recordings.dir, 100, TrimRecordings::lower, TrimRecordings::upper);
+		cof.cleanCacheOnSeperateThread(true);
+		cof.parseFiles(TrimRecordings::ts(0), true, true);
+		cof.cleanCacheOnSeperateThread(false);
+	} // a drop thread which is not joined here ends the process
+	BOOST_TEST(true);
+}
+
+BOOST_AUTO_TEST_CASE(background_drop_keeps_the_latest_seek_target, *boost::unit_test::timeout(60))
+{
+	LoggerSetup setup;
+	TrimRecordings recordings;
+	std::vector<std::string> files;
+	for (int i = 0; i < 10; i++)
+	{
+		files.push_back(recordings.add(TrimRecordings::ts(i)));
+	}
+	OrderedCacheOfFiles cof(recordings.dir, 100, TrimRecordings::lower, TrimRecordings::upper);
+	cof.cleanCacheOnSeperateThread(true);
+
+	// Whether the drop started by the first seek runs before or after the second seek is up to the
+	// scheduler, so repeat it.
+	int wrongFiles = 0, lostTargets = 0;
+	for (int round = 0; round < 300; round++)
+	{
+		cof.clearCache();
+		uint64_t skipMsecs = 0;
+		std::string fileName;
+		cof.getRandomSeekFile(TrimRecordings::ts(0) + 1000, true, skipMsecs, fileName); // loads all, starts a drop
+		cof.getRandomSeekFile(TrimRecordings::ts(8) + 1000, true, skipMsecs, fileName);
+		wrongFiles += fileName != files[8];
+		while (cof.getCacheSize() >= TrimRecordings::lower)
+		{
+			std::this_thread::sleep_for(std::chrono::microseconds(100));
+		}
+		lostTargets += cof.getSnapShot().count(files[8]) == 0;
+	}
+	BOOST_TEST(wrongFiles == 0);
+	BOOST_TEST(lostTargets == 0);
+}
+
+BOOST_AUTO_TEST_CASE(concurrent_use_with_background_drop, *boost::unit_test::timeout(300))
+{
+	LoggerSetup setup;
+	TrimRecordings recordings;
+	std::vector<std::string> files;
+	for (int i = 0; i < 10; i++)
+	{
+		files.push_back(recordings.add(TrimRecordings::ts(i)));
+	}
+	OrderedCacheOfFiles cof(recordings.dir, 100, TrimRecordings::lower, TrimRecordings::upper);
+	cof.cleanCacheOnSeperateThread(true);
+	cof.parseFiles(TrimRecordings::ts(0), true, true);
+
+	// Boost.Test checks are not thread safe, so the threads only count.
+	const int rounds = 100;
+	std::atomic<int> wrongSeeks{0}, seeks{0}, exceptions{0};
+	std::vector<std::thread> threads;
+	auto run = [&](std::function<void(int)> work) {
+		threads.emplace_back([&, work] {
+			for (int round = 0; round < rounds; round++)
+			{
+				try
+				{
+					work(round);
+				}
+				catch (const std::exception &)
+				{
+					exceptions++;
+				}
+			}
+		});
+	};
+	auto seek = [&](int index, bool direction) {
+		uint64_t skipMsecs = 0;
+		std::string fileName;
+		bool found = cof.getRandomSeekFile(TrimRecordings::ts(index) + 1000, direction, skipMsecs, fileName);
+		seeks++;
+		if (!found || fileName != files[index] || skipMsecs != 1000)
+		{
+			wrongSeeks++;
+		}
+	};
+	run([&](int round) { seek(round * 7 % 10, true); });
+	run([&](int round) { seek(round * 3 % 10, false); });
+	// both parses load every file, so they leave no hole in the cache
+	run([&](int round) { round % 2 ? cof.parseFiles(TrimRecordings::ts(0), true, true) : cof.parseFiles(TrimRecordings::ts(9), false, true); });
+	run([&](int round) {
+		uint64_t start = 0, end = 0;
+		std::string previous, next, file = files[round % 10];
+		cof.getCacheSize();
+		cof.getSnapShot();
+		cof.getFileDuration(file);
+		cof.isTimeStampInFile(file, TrimRecordings::ts(round % 10));
+		cof.fetchFromCache(file, start, end);
+		cof.getPreviousAndNextFile(file, previous, next);
+	});
+	run([&](int round) { round % 2 ? cof.clearCache() : cof.deleteLostEntry(files[0]); });
+	for (auto &thread : threads)
+	{
+		thread.join();
+	}
+
+	BOOST_TEST(seeks == 2 * rounds);
+	BOOST_TEST(wrongSeeks == 0);
+	BOOST_TEST(exceptions == 0);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

@@ -6,32 +6,27 @@
 #include <boost/multi_index/identity.hpp>
 #include <boost/multi_index/member.hpp>
 
+#include <condition_variable>
+#include <map>
+#include <mutex>
 #include <string>
+#include <thread>
+#include <vector>
 #define batch_size 1440
 
 namespace fs = boost::filesystem;
 namespace bmi = boost::multi_index;
 
 
+// All public methods can be called from any thread. One mutex guards the whole cache, and a call holds it
+// until it returns, also while it reads the disk.
 class OrderedCacheOfFiles
 {
 public:
 	OrderedCacheOfFiles(std::string& video_folder, uint32_t initial_batch_size = 1440, uint32_t _lowerWaterMark = 1441, uint32_t _upperWaterMark = 2880);
-	~OrderedCacheOfFiles()
-	{
-		if (!cleanCacheOnMainThread && mThread)
-		{
-			mThread->join();
-		}
-	}
-	void updateBatchSize(uint32_t _batchSize)
-	{
-		batchSize = _batchSize;
-	}
-	void cleanCacheOnSeperateThread(bool flag)
-	{
-		cleanCacheOnMainThread = !flag;
-	}
+	~OrderedCacheOfFiles();
+	void updateBatchSize(uint32_t _batchSize);
+	void cleanCacheOnSeperateThread(bool flag);
 	void deleteLostEntry(std::string& filePath);
 	uint64_t getFileDuration(std::string& filename);
 	// Note - getFileAt() is an unreliable method. Use ONLY if you know what you are doing.
@@ -44,24 +39,28 @@ public:
 	bool parseFiles(uint64_t start_ts, bool direction, bool includeFloorFile = false, bool disableBatchSizeCheck = false, uint64_t skipTS = 0);
 	bool getRandomSeekFile(uint64_t ts, bool direction, uint64_t& skipMsecs, std::string& fileName);
 	bool getFileFromCache(uint64_t timestamp, bool direction, std::string& fileName);
-	size_t getCacheSize()
-	{
-		return videoCache.size();
-	}
+	size_t getCacheSize();
 	bool fetchAndUpdateFromDisk(std::string videoFile, uint64_t& start_ts, uint64_t& end_ts);
 	bool fetchFromCache(std::string& videoFile, uint64_t& start_ts, uint64_t& end_ts);
 	void readVideoStartEnd(std::string& filePath, uint64_t& start_ts, uint64_t& end_ts);
 	void clearCache();
 	bool refreshCache();
-	std::string getLastVideoInCache() { return videoCache.rbegin()->path; }
+	std::string getLastVideoInCache(); // throws MP4_OCOF_EMPTY
 	void updateCache(std::string& filePath, uint64_t& start_ts, uint64_t& end_ts); // allow updates from playback
 	std::map<std::string, std::pair<uint64_t, uint64_t>> getSnapShot(); // too costly, use for debugging only
 	bool probe(boost::filesystem::path dirPath, std::string& videoName);
 	bool getPreviousAndNextFile(std::string videoPath, std::string& previousFile, std::string& nextFile);
 private:
 	bool lastKnownPlaybackDir = true; // sync with mp4 playback
-	std::mutex m_mutex;
-	boost::shared_ptr<std::thread> mThread = nullptr;
+	std::mutex m_mutex; // guards every other member except dropThread's join in the destructor
+
+	// The drop thread starts with the first background drop and runs until the destructor.
+	std::thread dropThread;
+	std::condition_variable dropThreadWakeup;
+	bool dropRequested = false;
+	bool stopDropThread = false;
+	uint64_t dropAroundTS = 0; // the latest parse or seek time; its files are kept
+
 	int cacheSize = 1440;
 	int batchSize = 1440;
 	std::string rootDir = "";
@@ -125,11 +124,20 @@ private:
 	VideoCache videoCache;
 	VideoCache::index<videoTS>::type& videoCacheStartTSIndex = videoCache.get<videoTS>();
 
+	// Everything below expects m_mutex to be held by the caller.
+
 	// Cache methods
 	void insertInVideoCache(Video vid);
+	std::string getFileAtLocked(uint64_t timestamp, bool direction);
+	std::string getNextFileAfterLocked(std::string& currentFile, bool direction);
+	bool isTimeStampInFileLocked(std::string& filename, uint64_t timestamp);
+	void updateCacheLocked(std::string& filePath, uint64_t& start_ts, uint64_t& end_ts);
+	bool getFileFromCacheLocked(uint64_t timestamp, bool direction, std::string& fileName);
+	bool parseFilesLocked(uint64_t start_ts, bool direction, bool includeFloorFile = false, bool disableBatchSizeCheck = false, uint64_t skipTS = 0);
 
 	// Cache cleanup strategy
 	void retireOldFiles(uint64_t startTSofRelevantFile);
 	void dropFarthestFromTS(uint64_t startTS);
 
+	void runDropThread(); // the drop thread; takes m_mutex itself
 };
