@@ -15,6 +15,8 @@
 #include "Mp4ReaderSource.h"
 #include "ExternalSourceModule.h"
 #include "Mp4WriterSinkUtils.h"
+#include "OrderedCacheOfFiles.h"
+#include "AIPExceptions.h"
 #include <boost/filesystem.hpp>
 
 BOOST_AUTO_TEST_SUITE(mp4WriterSink_tests)
@@ -90,6 +92,57 @@ BOOST_AUTO_TEST_CASE(recording_folder_month_jpeg)
 BOOST_AUTO_TEST_CASE(recording_folder_month_h264)
 {
 	checkRecordingFolderNames(FrameMetadata::FrameType::H264_DATA);
+}
+
+// Recordings made before the month fix sit in folders that are one month low and are not renamed.
+// The reader orders files by path, so old and new folders must still sort in time order.
+BOOST_AUTO_TEST_CASE(old_and_new_month_folders_read_in_time_order)
+{
+	const std::string fixture = "data/Mp4_videos/mp4_seek_tests/20220522/0016/1655895162221.mp4";
+	TempFolder temp;
+	auto root = boost::filesystem::canonical(temp.path);
+	std::vector<std::string> expected;
+
+	auto addRecording = [&](const boost::filesystem::path &target)
+	{
+		boost::filesystem::create_directories(target.parent_path());
+		boost::filesystem::copy_file(fixture, target);
+		expected.push_back(target.string());
+	};
+
+	// old style folders: 15 December 2023 and 10 January 2024, months written as 11 and 00
+	addRecording(root / "20231115" / "0012" / "1702641600000.mp4");
+	addRecording(root / "20240010" / "0012" / "1704888000000.mp4");
+
+	// later recordings, in the folders the writer creates now: 20 January and 15 February 2024
+	for (uint64_t ts : {1705752000000ULL, 1707998400000ULL})
+	{
+		Mp4WriterSinkUtils utils;
+		uint32_t chunkTime = 1;
+		uint32_t syncTime = 10;
+		boost::filesystem::path relPath;
+		std::string fileName, nextFrameFileName;
+		bool syncFlag = false;
+		utils.parseTSJpeg(ts, chunkTime, syncTime, relPath, fileName, syncFlag, root.string(), nextFrameFileName);
+		addRecording(nextFrameFileName);
+	}
+	BOOST_TEST(boost::filesystem::path(expected[2]).parent_path().parent_path().filename().string().substr(0, 6) == "202401");
+	BOOST_TEST(boost::filesystem::path(expected[3]).parent_path().parent_path().filename().string().substr(0, 6) == "202402");
+
+	std::string rootDir = root.string();
+	OrderedCacheOfFiles cof(rootDir);
+	std::string current;
+	BOOST_TEST_REQUIRE(cof.probe(root, current));
+	BOOST_TEST_REQUIRE(cof.parseFiles(1702641600000ULL, true, true));
+
+	std::vector<std::string> visited = {current};
+	while (visited.size() < expected.size())
+	{
+		current = cof.getNextFileAfter(current, true);
+		visited.push_back(current);
+	}
+	BOOST_TEST(visited == expected, boost::test_tools::per_element());
+	BOOST_CHECK_THROW(cof.getNextFileAfter(current, true), Mp4_Exception);
 }
 
 void writeH264(bool readLoop, int sleepSeconds, std::string outFolderPath, int chunkTime = 1)
