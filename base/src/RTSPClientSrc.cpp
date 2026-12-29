@@ -68,7 +68,9 @@ public:
         av_dict_set(&avdic, "rtsp_transport", (bUseTCP)?"tcp":"udp", 0);
         av_dict_set(&avdic, "max_delay", "100", 0);
 
-        if (avformat_open_input(&pFormatCtx, path.c_str(), NULL, &avdic) != 0)
+        auto openResult = avformat_open_input(&pFormatCtx, path.c_str(), NULL, &avdic);
+        av_dict_free(&avdic); // only used by open; holds the options it did not consume
+        if (openResult != 0)
         {
             LOG_ERROR << "can't open the URL." << path <<std::endl;
             bConnected = false;

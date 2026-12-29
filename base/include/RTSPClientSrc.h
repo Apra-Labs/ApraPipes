@@ -18,11 +18,15 @@ public:
 
 	size_t getSerializeSize()
 	{
-		return ModuleProps::getSerializeSize() + sizeof(rtspURL) + sizeof(userName) + sizeof(password), sizeof(useTCP);
+		return ModuleProps::getSerializeSize() + sizeof(rtspURL) + sizeof(userName) + sizeof(password) + sizeof(useTCP) +
+			sizeof(silenceTimeoutMs) + sizeof(connectTimeoutMs) + sizeof(maxRetryDelayMs);
 	}
 
 	string rtspURL, userName, password;
 	bool useTCP = true;
+	uint32_t silenceTimeoutMs = 10000; // longest silence before the connection counts as lost
+	uint32_t connectTimeoutMs = 5000;  // limit for one connect attempt
+	uint32_t maxRetryDelayMs = 5000;   // longest delay between reconnect attempts
 
 	// ============================================================
 	// Property Binding for Declarative Pipeline
@@ -37,6 +41,9 @@ public:
 		apra::applyProp(props.userName, "userName", values, false, missingRequired);
 		apra::applyProp(props.password, "password", values, false, missingRequired);
 		apra::applyProp(props.useTCP, "useTCP", values, false, missingRequired);
+		apra::applyProp(props.silenceTimeoutMs, "silenceTimeoutMs", values, false, missingRequired);
+		apra::applyProp(props.connectTimeoutMs, "connectTimeoutMs", values, false, missingRequired);
+		apra::applyProp(props.maxRetryDelayMs, "maxRetryDelayMs", values, false, missingRequired);
 	}
 
 	apra::ScalarPropertyValue getProperty(const std::string& propName) const {
@@ -44,6 +51,9 @@ public:
 		if (propName == "userName") return userName;
 		if (propName == "password") return password;
 		if (propName == "useTCP") return useTCP;
+		if (propName == "silenceTimeoutMs") return static_cast<int64_t>(silenceTimeoutMs);
+		if (propName == "connectTimeoutMs") return static_cast<int64_t>(connectTimeoutMs);
+		if (propName == "maxRetryDelayMs") return static_cast<int64_t>(maxRetryDelayMs);
 		throw std::runtime_error("Unknown property: " + propName);
 	}
 
@@ -67,6 +77,9 @@ private:
 		ar& userName;
 		ar& password;
 		ar& useTCP;
+		ar& silenceTimeoutMs;
+		ar& connectTimeoutMs;
+		ar& maxRetryDelayMs;
 	}
 };
 

@@ -813,7 +813,10 @@ void ensureBuiltinModulesRegistered() {
                 .networkURLProp("rtspURL", "RTSP stream URL (e.g., rtsp://host:port/path)", true)
                 .stringProp("userName", "Authentication username", false, "")
                 .stringProp("password", "Authentication password", false, "")
-                .boolProp("useTCP", "Use TCP transport instead of UDP", false, true);
+                .boolProp("useTCP", "Use TCP transport instead of UDP", false, true)
+                .intProp("silenceTimeoutMs", "Longest silence in ms before the connection counts as lost", false, 10000, 1)
+                .intProp("connectTimeoutMs", "Limit in ms for one connect attempt", false, 5000, 1)
+                .intProp("maxRetryDelayMs", "Longest delay in ms between reconnect attempts", false, 5000, 1);
         }
 #endif
 
