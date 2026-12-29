@@ -1092,4 +1092,82 @@ BOOST_AUTO_TEST_CASE(concurrent_use_with_background_drop, *boost::unit_test::tim
 	BOOST_TEST(exceptions == 0);
 }
 
+// Three days of recordings, one file of about 4 seconds per minute: more than the default upper watermark.
+struct LongRecording : TempRecordings
+{
+	static constexpr uint64_t base = 1655856000000ULL; // 2022-06-22 00:00 UTC
+	static constexpr int hours = 72;
+	static constexpr uint64_t minuteMs = 60 * 1000;
+
+	static uint64_t ts(int hour, int minute) { return base + (hour * 60 + minute) * minuteMs; }
+
+	std::string path(int hour, int minute)
+	{
+		auto hourName = std::to_string(hour % 24);
+		return (root / std::to_string(20220622 + hour / 24) / (std::string(4 - hourName.size(), '0') + hourName) /
+			(std::to_string(ts(hour, minute)) + ".mp4")).string();
+	}
+
+	LongRecording()
+	{
+		boost::filesystem::path original;
+		int files = 0;
+		for (int hour = 0; hour < hours; hour++)
+		{
+			boost::filesystem::create_directories(boost::filesystem::path(path(hour, 0)).parent_path());
+			for (int minute = 0; minute < 60; minute++)
+			{
+				// NTFS allows 1023 links to one file. The parser ignores files directly in the root.
+				if (files++ % 1000 == 0)
+				{
+					original = root / ("original" + std::to_string(files) + ".mp4");
+					boost::filesystem::copy_file("data/Mp4_videos/mp4_seek_tests/20220522/0016/1655895162221.mp4", original);
+				}
+				boost::filesystem::create_hard_link(original, path(hour, minute));
+			}
+		}
+	}
+
+	// one seek per hour, in playback order; returns how many did not open the file which holds the time
+	int wrongSeeks(bool direction, bool separateThread)
+	{
+		std::string dir = root.string();
+		OrderedCacheOfFiles cof(dir);
+		cof.cleanCacheOnSeperateThread(separateThread);
+		cof.parseFiles(direction ? ts(0, 0) : ts(hours - 1, 59), direction, true);
+		int wrong = 0;
+		for (int i = 0; i < hours; i++)
+		{
+			int hour = direction ? i : hours - 1 - i;
+			uint64_t skipMsecs = 0;
+			std::string fileName;
+			try
+			{
+				bool found = cof.getRandomSeekFile(ts(hour, 30) + 1000, direction, skipMsecs, fileName);
+				wrong += !found || fileName != path(hour, 30) || skipMsecs != 1000;
+			}
+			catch (const std::exception &)
+			{
+				wrong++;
+			}
+		}
+		return wrong;
+	}
+};
+
+BOOST_AUTO_TEST_CASE(hourly_seeks_across_three_days, *boost::unit_test::timeout(300))
+{
+	LoggerSetup setup;
+	boost::filesystem::path root;
+	{
+		LongRecording recording;
+		root = recording.root;
+		BOOST_TEST(recording.wrongSeeks(true, false) == 0);
+		BOOST_TEST(recording.wrongSeeks(false, false) == 0);
+		BOOST_TEST(recording.wrongSeeks(true, true) == 0);
+		BOOST_TEST(recording.wrongSeeks(false, true) == 0);
+	}
+	BOOST_TEST(!boost::filesystem::exists(root));
+}
+
 BOOST_AUTO_TEST_SUITE_END()
