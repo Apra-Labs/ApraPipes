@@ -10,6 +10,7 @@
 #include "H264Metadata.h"
 #include "ExternalSourceModule.h"
 #include <boost/asio.hpp>
+#include <boost/filesystem.hpp>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -17,6 +18,7 @@
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -608,6 +610,53 @@ BOOST_AUTO_TEST_CASE(stop_is_bounded_while_a_write_is_blocked, *boost::unit_test
 		}
 		return msSince(recordingSince) > 1000; // 50 MB have filled the socket buffers by now
 	});
+}
+
+#ifdef __linux__
+static int openFileDescriptors()
+{
+	boost::filesystem::directory_iterator first("/proc/self/fd"), last;
+	return static_cast<int>(std::distance(first, last));
+}
+#endif
+
+BOOST_AUTO_TEST_CASE(twenty_reconnects_leave_no_connection_open, *boost::unit_test::timeout(180))
+{
+	const int reconnects = 20;
+	LocalServer server(LocalServer::SERVE);
+	RTSPPusherProps props(server.url(), "test");
+	props.maxRetryDelayMs = 50;
+	PusherUnderTest test(props);
+	BOOST_TEST_REQUIRE(test.init());
+	BOOST_TEST_REQUIRE(test.pushUntil(KEY_FRAME, [&] { return server.receivesVideo(1); }, 5000));
+
+#ifdef __linux__
+	int fdsAfterFirst = 0;
+#endif
+	for (int i = 1; i <= reconnects; i++)
+	{
+		// The server keeps its side open, so only the pusher can close the old connection.
+		server.endSessions();
+		BOOST_TEST_REQUIRE(test.pushUntil(KEY_FRAME, [&] { return server.receivesVideo(i + 1); }, 10000));
+		BOOST_TEST_REQUIRE(waitUntil([&] { return server.open == 1; }, 2000));
+		BOOST_TEST(server.accepted == i + 1);
+#ifdef __linux__
+		if (i == 1)
+		{
+			fdsAfterFirst = openFileDescriptors();
+		}
+#endif
+	}
+	BOOST_TEST(server.mostOpen == 1);
+#ifdef __linux__
+	auto fdsAtEnd = openFileDescriptors();
+	BOOST_TEST_MESSAGE("open file descriptors: " << fdsAfterFirst << " after the first reconnect, " << fdsAtEnd << " at the end");
+	BOOST_TEST(fdsAtEnd <= fdsAfterFirst);
+#endif
+
+	BOOST_TEST(test.pusher->term());
+	test.source->term();
+	BOOST_TEST(waitUntil([&] { return server.open == 0; }, 2000));
 }
 
 BOOST_AUTO_TEST_CASE(basic, *boost::unit_test::disabled())
