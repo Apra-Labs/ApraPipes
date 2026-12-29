@@ -17,6 +17,7 @@
 #include "Mp4WriterSinkUtils.h"
 #include "OrderedCacheOfFiles.h"
 #include "AIPExceptions.h"
+#include "libmp4.h"
 #include <boost/filesystem.hpp>
 #include <atomic>
 #include <cstdio>
@@ -459,6 +460,48 @@ BOOST_AUTO_TEST_CASE(h264_write_does_not_leak_per_frame)
 	stepper.term();
 
 	BOOST_TEST(liveAfter500 == liveAfter100);
+}
+
+BOOST_AUTO_TEST_CASE(h264_file_change_keeps_all_samples)
+{
+	TempFolder temp;
+	H264WriterStepper stepper(Mp4WriterSinkProps(1, 10, 24, temp.path.string()));
+	// 400 ms per frame: every pass over the 231 frames lasts longer than the 1 minute chunk,
+	// so each pass starts a new file with its SPS/PPS frame
+	for (size_t i = 0; i < 3 * 231; i++)
+	{
+		stepper.step(i, 1655895162221ULL + i * 400);
+	}
+	stepper.term();
+
+	std::vector<std::string> files;
+	for (boost::filesystem::recursive_directory_iterator it(temp.path), end; it != end; ++it)
+	{
+		if (it->path().extension() == ".mp4")
+		{
+			files.push_back(it->path().string());
+		}
+	}
+	BOOST_TEST(files.size() == 3);
+
+	for (auto &file : files)
+	{
+		struct mp4_demux *demux = nullptr;
+		BOOST_TEST_REQUIRE(mp4_demux_open(file.c_str(), &demux) == 0);
+		int videoTracks = 0;
+		for (int i = 0; i < mp4_demux_get_track_count(demux); i++)
+		{
+			struct mp4_track_info info;
+			BOOST_TEST_REQUIRE(mp4_demux_get_track_info(demux, i, &info) == 0);
+			if (info.type == MP4_TRACK_TYPE_VIDEO)
+			{
+				videoTracks++;
+				BOOST_TEST(info.sample_count == 231);
+			}
+		}
+		BOOST_TEST(videoTracks == 1);
+		mp4_demux_close(demux);
+	}
 }
 
 BOOST_AUTO_TEST_CASE(jpg_rgb_24_to_mp4v)
