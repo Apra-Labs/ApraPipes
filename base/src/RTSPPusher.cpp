@@ -24,7 +24,7 @@ class RTSPPusher::Detail
 	string mURL;
 	string mTitle;
 	int64_t totalDuration;
-	AVRational in_time_base;
+	AVRational in_time_base{0, 1};
 	bool isTCP;
 	uint32_t encoderTargetKbps;
 
@@ -75,8 +75,18 @@ class RTSPPusher::Detail
 	{
 		AVCodecParameters *c = video_st->codecpar;
 
-		c->extradata = (uint8_t *)(demuxer->getSPS_PPS().data());
-		c->extradata_size = (int)demuxer->getSPS_PPS().size();
+		// the context owns this copy and frees it with avformat_free_context
+		const_buffer sps_pps = demuxer->getSPS_PPS();
+		c->extradata = (uint8_t *)av_mallocz(sps_pps.size() + AV_INPUT_BUFFER_PADDING_SIZE);
+		if (!c->extradata)
+		{
+			return AVERROR(ENOMEM);
+		}
+		if (sps_pps.size())
+		{
+			memcpy(c->extradata, sps_pps.data(), sps_pps.size());
+		}
+		c->extradata_size = (int)sps_pps.size();
 		lastDiff = pts_adder = lastPTS = 0;
 		return 0;
 	}
@@ -102,7 +112,8 @@ public:
 	bool write_precoded_video_frame(boost::shared_ptr<Frame> &f)
 	{
 		mutable_buffer &codedFrame = *(f.get());
-		bool isKeyFrame = (f->mFrameType == H264Utils::H264_NAL_TYPE_IDR_SLICE);
+		// an IDR with SPS/PPS in front arrives as SEQ_PARAM once the demuxer has left its initial state
+		bool isKeyFrame = (f->mFrameType == H264Utils::H264_NAL_TYPE_IDR_SLICE || f->mFrameType == H264Utils::H264_NAL_TYPE_SEQ_PARAM);
 		totalDuration += duration;
 
 		pkt->stream_index = video_st->index;
@@ -111,8 +122,7 @@ public:
 
 		pkt->data = (uint8_t *)codedFrame.data();
 		pkt->size = (int)codedFrame.size();
-		if (isKeyFrame)
-			pkt->flags |= AV_PKT_FLAG_KEY;
+		pkt->flags = isKeyFrame ? AV_PKT_FLAG_KEY : 0; // pkt is reused for every frame
 
 		int ret = av_write_frame(outContext, pkt);
 
@@ -145,7 +155,10 @@ public:
 	bool isFirstFrame;
 	AVPacket *pkt;
 
-	Detail(RTSPPusherProps props) : mURL(props.URL), mTitle(props.title), isTCP(props.isTCP), connectionStatus(CONNECTION_FAILED), isFirstFrame(false), duration(0), encoderTargetKbps(props.encoderTargetKbps)
+	Detail(RTSPPusherProps props) : frame(nullptr), src_picture(), dst_picture(), outContext(nullptr), video_st(nullptr), video_codec(nullptr),
+		mURL(props.URL), mTitle(props.title), totalDuration(0), isTCP(props.isTCP), encoderTargetKbps(props.encoderTargetKbps),
+		width(0), height(0), bitrate(0), fps_den(0), fps_num(0), lastPTS(0), lastDiff(0), pts_adder(0), duration(0),
+		connectionStatus(CONNECTION_FAILED), isFirstFrame(false), pkt(nullptr)
 	{
 		demuxer = boost::shared_ptr<H264FrameDemuxer>(new H264FrameDemuxer());
 		pkt = av_packet_alloc();
@@ -243,6 +256,7 @@ public:
 		av_sdp_create(ac, 1, buf, 1024);
 
 		ret = avformat_write_header(outContext, &options);
+		av_dict_free(&options); // holds the options the muxer did not consume
 
 		// Why is it not returning if RTSP server is not available?
 		// is there some timeout mechanism that needs to be implemented?
@@ -262,20 +276,16 @@ public:
 
 	bool term(EventType status)
 	{
-		if (video_st)
+		if (video_st && status != CONNECTION_FAILED)
 		{
-			if (status != CONNECTION_FAILED)
-			{
-				av_write_trailer(outContext);
-			}
-
-			video_st->codecpar->extradata = 0;
-			video_st->codecpar->extradata_size = 0;
+			av_write_trailer(outContext);
 		}
 
 		if (outContext)
 		{
-			avformat_free_context(outContext);
+			avformat_free_context(outContext); // also frees video_st and its extradata
+			outContext = nullptr;
+			video_st = nullptr;
 			return true;
 		}
 		else

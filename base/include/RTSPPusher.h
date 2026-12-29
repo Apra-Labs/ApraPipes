@@ -23,6 +23,8 @@ public:
 	std::string title;
 	bool isTCP;
 	uint32_t encoderTargetKbps;
+	uint32_t connectWriteTimeoutMs = 2000; // limit for one connect or write
+	uint32_t maxRetryDelayMs = 5000;       // longest delay between reconnect attempts
 
 	// ============================================================
 	// Property Binding for Declarative Pipeline
@@ -36,6 +38,8 @@ public:
 		apra::applyProp(props.URL, "url", values, true, missingRequired);
 		apra::applyProp(props.title, "title", values, false, missingRequired);
 		apra::applyProp(props.isTCP, "isTCP", values, false, missingRequired);
+		apra::applyProp(props.connectWriteTimeoutMs, "connectWriteTimeoutMs", values, false, missingRequired);
+		apra::applyProp(props.maxRetryDelayMs, "maxRetryDelayMs", values, false, missingRequired);
 		// Handle uint32_t via int64_t
 		auto it = values.find("encoderTargetKbps");
 		if (it != values.end()) {
@@ -50,6 +54,8 @@ public:
 		if (propName == "title") return title;
 		if (propName == "isTCP") return isTCP;
 		if (propName == "encoderTargetKbps") return static_cast<int64_t>(encoderTargetKbps);
+		if (propName == "connectWriteTimeoutMs") return static_cast<int64_t>(connectWriteTimeoutMs);
+		if (propName == "maxRetryDelayMs") return static_cast<int64_t>(maxRetryDelayMs);
 		throw std::runtime_error("Unknown property: " + propName);
 	}
 

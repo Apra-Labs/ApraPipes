@@ -941,7 +941,9 @@ void ensureBuiltinModulesRegistered() {
                 .stringProp("url", "RTSP server URL to push to", true)
                 .stringProp("title", "Stream title", false, "stream")
                 .boolProp("isTCP", "Use TCP transport", false, true)
-                .intProp("encoderTargetKbps", "Target bitrate in Kbps", false, 2048, 100, 50000);
+                .intProp("encoderTargetKbps", "Target bitrate in Kbps", false, 2048, 100, 50000)
+                .intProp("connectWriteTimeoutMs", "Limit in ms for one connect or write", false, 2000, 1)
+                .intProp("maxRetryDelayMs", "Longest delay in ms between reconnect attempts", false, 5000, 1);
         }
 #endif
 
