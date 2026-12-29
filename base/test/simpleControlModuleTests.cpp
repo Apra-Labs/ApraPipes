@@ -412,6 +412,54 @@ struct ControlledPipeline
 	}
 };
 
+class RecordingControlModule : public SimpleControlModule
+{
+public:
+	std::atomic<int> stepCommands{0};
+
+	RecordingControlModule() : SimpleControlModule(SimpleControlModuleProps()) {}
+
+protected:
+	bool handleCommand(Command::CommandType type, frame_sp &frame) override
+	{
+		if (type == Command::CommandType::Step)
+		{
+			stepCommands++;
+		}
+		return true;
+	}
+};
+
+BOOST_AUTO_TEST_CASE(control_module_handles_commands_after_pause_play_cycles)
+{
+	auto control = boost::shared_ptr<RecordingControlModule>(new RecordingControlModule);
+	ControlledPipeline pipeline(control);
+	pipeline.p->run_all_threaded();
+	BOOST_TEST_REQUIRE(pipeline.waitForControlThread());
+	BOOST_TEST_REQUIRE(pipeline.waitForMoreFrames());
+
+	for (int cycle = 0; cycle < 10; cycle++)
+	{
+		BOOST_TEST_CONTEXT("cycle " << cycle)
+		{
+			pipeline.p->pause();
+			int producedAtPause = pipeline.source->produced;
+			// the source runs at 60 fps: enough time for several frames if it did not pause
+			std::this_thread::sleep_for(std::chrono::milliseconds(150));
+			BOOST_TEST(pipeline.source->produced <= producedAtPause + 1);
+
+			pipeline.p->play();
+			BOOST_TEST_REQUIRE(pipeline.waitForMoreFrames());
+		}
+	}
+
+	BOOST_TEST(control->stepCommands == 0);
+	control->queueStep();
+	BOOST_TEST(waitFor([&]() { return control->stepCommands == 1; }));
+	BOOST_TEST(control->isModuleRunning());
+	BOOST_TEST_REQUIRE(pipeline.stop());
+}
+
 BOOST_AUTO_TEST_CASE(pause_and_play_with_control_module)
 {
 	ControlledPipeline pipeline;
