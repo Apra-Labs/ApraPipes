@@ -224,6 +224,12 @@ std::string OrderedCacheOfFiles::getFileAt(uint64_t timestamp, bool direction)
 		return cacheIteratorState.END_ITER; // no correct file - isTimeStampInFile will return false for empty string
 	}
 
+	// fwd play, ts after every file's start: the last file. end() must not be dereferenced.
+	if (lowerBoundIter == videoCacheStartTSIndex.end())
+	{
+		return videoCacheStartTSIndex.rbegin()->path;
+	}
+
 	// exact match
 	if (lowerBoundIter->start_ts == timestamp)
 	{

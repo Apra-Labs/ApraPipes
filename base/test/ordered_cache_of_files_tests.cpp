@@ -9,6 +9,7 @@
 #include "Logger.h"
 #include "OrderedCacheOfFiles.h"
 #include "AIPExceptions.h"
+#include <fstream>
 
 BOOST_AUTO_TEST_SUITE(ordered_file_cache)
 
@@ -807,6 +808,71 @@ BOOST_AUTO_TEST_CASE(cache_refresh)
 		auto fileItr = snap.find(boost::filesystem::canonical(it->second).string());
 		BOOST_TEST((fileItr != snap.end()));
 	}
+}
+
+// A temporary <root>/yyyymmdd/0000/<ts>.mp4 tree, removed on destruction.
+struct TempRecordings
+{
+	boost::filesystem::path root;
+
+	TempRecordings()
+	{
+		auto path = boost::filesystem::temp_directory_path() / boost::filesystem::unique_path("ocof-%%%%-%%%%-%%%%");
+		boost::filesystem::create_directories(path / "20220622" / "0000");
+		root = boost::filesystem::canonical(path);
+	}
+
+	~TempRecordings()
+	{
+		boost::system::error_code ec;
+		boost::filesystem::remove_all(root, ec);
+	}
+
+	std::string path(uint64_t ts)
+	{
+		return (root / "20220622" / "0000" / (std::to_string(ts) + ".mp4")).string();
+	}
+
+	// an empty file: enough for everything which only looks at names
+	std::string addEmpty(uint64_t ts)
+	{
+		std::ofstream file(path(ts));
+		return path(ts);
+	}
+};
+
+BOOST_AUTO_TEST_CASE(getFileAt_after_last_file)
+{
+	LoggerSetup setup;
+	TempRecordings recordings;
+	auto first = recordings.addEmpty(1000);
+	auto middle = recordings.addEmpty(2000);
+	auto last = recordings.addEmpty(3000);
+	std::string dir = recordings.root.string();
+	OrderedCacheOfFiles cof(dir, 100, 100, 1000);
+	cof.parseFiles(0, true);
+
+	BOOST_TEST(cof.getFileAt(3001, true) == last);
+	BOOST_TEST(cof.getFileAt(UINT64_MAX, true) == last);
+
+	// unchanged behaviour
+	BOOST_TEST(cof.getFileAt(3001, false) == "END_ITERATOR");
+	BOOST_TEST(cof.getFileAt(2000, true) == middle);
+	BOOST_TEST(cof.getFileAt(2000, false) == middle);
+	BOOST_TEST(cof.getFileAt(500, true) == first);
+	BOOST_CHECK_THROW(cof.getFileAt(500, false), Mp4_Exception);
+}
+
+BOOST_AUTO_TEST_CASE(getFileAt_after_last_file_single_file)
+{
+	LoggerSetup setup;
+	TempRecordings recordings;
+	auto only = recordings.addEmpty(1000);
+	std::string dir = recordings.root.string();
+	OrderedCacheOfFiles cof(dir, 100, 100, 1000);
+	cof.parseFiles(0, true);
+
+	BOOST_TEST(cof.getFileAt(1001, true) == only);
 }
 
 BOOST_AUTO_TEST_SUITE_END()
