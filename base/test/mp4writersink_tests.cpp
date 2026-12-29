@@ -14,9 +14,83 @@
 #include "ExternalSinkModule.h"
 #include "Mp4ReaderSource.h"
 #include "ExternalSourceModule.h"
+#include "Mp4WriterSinkUtils.h"
 #include <boost/filesystem.hpp>
 
 BOOST_AUTO_TEST_SUITE(mp4WriterSink_tests)
+
+struct TempFolder
+{
+	boost::filesystem::path path;
+
+	TempFolder() : path(boost::filesystem::temp_directory_path() / boost::filesystem::unique_path("mp4writer-%%%%-%%%%-%%%%"))
+	{
+		boost::filesystem::create_directories(path);
+	}
+
+	~TempFolder()
+	{
+		boost::system::error_code ec;
+		boost::filesystem::remove_all(path, ec);
+	}
+};
+
+// Checks <baseFolder>/yyyymmdd/00hh/<ts>.mp4 for mid-month timestamps (12:00 UTC on the 15th),
+// so that the local time zone can change the day and the hour but never the month.
+void checkRecordingFolderNames(short frameType)
+{
+	const std::vector<std::pair<uint64_t, std::string>> cases = {
+		{1673784000000ULL, "202301"}, // January
+		{1686830400000ULL, "202306"}, // June
+		{1702641600000ULL, "202312"}  // December
+	};
+
+	TempFolder temp;
+	for (auto &testCase : cases)
+	{
+		uint64_t ts = testCase.first;
+		std::time_t t = static_cast<std::time_t>(ts / 1000);
+		std::tm tm = *std::localtime(&t);
+		int day = tm.tm_mday;
+		int hour = tm.tm_hour;
+
+		// a new instance per timestamp - it caches the last folder
+		Mp4WriterSinkUtils utils;
+		uint32_t chunkTime = 1;
+		uint32_t syncTime = 10;
+		boost::filesystem::path relPath;
+		std::string fileName, nextFrameFileName;
+		bool syncFlag = false;
+
+		if (frameType == FrameMetadata::FrameType::H264_DATA)
+		{
+			utils.parseTSH264(ts, chunkTime, syncTime, relPath, fileName, syncFlag, frameType,
+				H264Utils::H264_NAL_TYPE_IDR_SLICE, temp.path.string(), nextFrameFileName);
+		}
+		else
+		{
+			utils.parseTSJpeg(ts, chunkTime, syncTime, relPath, fileName, syncFlag, temp.path.string(), nextFrameFileName);
+		}
+
+		std::string yyyymmdd = testCase.second + utils.format_2(day);
+		auto expectedRelPath = boost::filesystem::path(yyyymmdd) / utils.format_hrs(hour);
+
+		BOOST_TEST(relPath.string() == expectedRelPath.string());
+		BOOST_TEST(fileName == std::to_string(ts) + ".mp4");
+		BOOST_TEST(nextFrameFileName == (temp.path / expectedRelPath / fileName).string());
+		BOOST_TEST(boost::filesystem::is_directory(temp.path / expectedRelPath));
+	}
+}
+
+BOOST_AUTO_TEST_CASE(recording_folder_month_jpeg)
+{
+	checkRecordingFolderNames(FrameMetadata::FrameType::ENCODED_IMAGE);
+}
+
+BOOST_AUTO_TEST_CASE(recording_folder_month_h264)
+{
+	checkRecordingFolderNames(FrameMetadata::FrameType::H264_DATA);
+}
 
 void writeH264(bool readLoop, int sleepSeconds, std::string outFolderPath, int chunkTime = 1)
 {
