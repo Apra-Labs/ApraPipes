@@ -11,11 +11,12 @@
 #include "ExternalSinkModule.h"
 #include "APErrorObject.h"
 #include <boost/asio.hpp>
+#include <boost/filesystem.hpp>
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <functional>
-#include <future>
+#include <iterator>
 #include <memory>
 #include <set>
 #include <thread>
@@ -420,6 +421,53 @@ BOOST_AUTO_TEST_CASE(reconnects_by_itself_after_silence, *boost::unit_test::time
 	client.sink->term();
 	BOOST_TEST(waitUntil([&] { return camera.open == 0; }, 2000));
 	BOOST_TEST(camera.teardowns >= 1);
+}
+
+#ifdef __linux__
+static int openFileDescriptors()
+{
+	boost::filesystem::directory_iterator first("/proc/self/fd"), last;
+	return static_cast<int>(std::distance(first, last));
+}
+#endif
+
+BOOST_AUTO_TEST_CASE(twenty_reconnects_leave_no_connection_open, *boost::unit_test::timeout(180))
+{
+	const int reconnects = 20;
+	LocalCamera camera;
+	ClientUnderTest client(camera.url(), 200, 2000);
+	BOOST_REQUIRE(client.source->init());
+	BOOST_REQUIRE(client.sink->init());
+	BOOST_REQUIRE(client.stepUntilFrame(5000));
+
+#ifdef __linux__
+	int fdsAfterFirst = 0;
+#endif
+	for (int i = 1; i <= reconnects; i++)
+	{
+		// The camera keeps its side open, so only the client can close the old connection.
+		camera.silenceCurrentConnections();
+		BOOST_REQUIRE(client.stepUntil([&] { return client.errors == i; }, 10000));
+		BOOST_REQUIRE(client.stepUntilFrame(10000));
+		BOOST_REQUIRE(waitUntil([&] { return camera.open == 1; }, 2000));
+		BOOST_TEST(camera.accepted == i + 1);
+#ifdef __linux__
+		if (i == 1)
+		{
+			fdsAfterFirst = openFileDescriptors();
+		}
+#endif
+	}
+	BOOST_TEST(camera.mostOpen == 1);
+#ifdef __linux__
+	auto fdsAtEnd = openFileDescriptors();
+	BOOST_TEST_MESSAGE("open file descriptors: " << fdsAfterFirst << " after the first reconnect, " << fdsAtEnd << " at the end");
+	BOOST_TEST(fdsAtEnd <= fdsAfterFirst);
+#endif
+
+	client.source->term();
+	client.sink->term();
+	BOOST_TEST(waitUntil([&] { return camera.open == 0; }, 2000));
 }
 
 // The limits are far above 6 s, so only the stop itself can end the blocked call in time.
