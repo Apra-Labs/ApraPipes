@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <chrono>
 #include <string>
 #include "Module.h"
@@ -88,6 +89,7 @@ public:
 	RTSPClientSrc(RTSPClientSrcProps _props);
 	virtual ~RTSPClientSrc();
 	bool init();
+	bool stop(); // also ends a connect or read in progress
 	bool term();
 	void setProps(RTSPClientSrcProps& props);
 	int getCurrentFps();
@@ -101,6 +103,7 @@ protected:
 	bool handlePropsChange(frame_sp& frame);
 private:
 	RTSPClientSrcProps mProps;
+	std::atomic<bool> mStopRequested{false};
 	class Detail;
 	boost::shared_ptr<Detail> mDetail;
 };
